@@ -13,11 +13,12 @@
 //
 // 服务仍然是 lib/server.mjs 的 startService（只有它有供应商密钥和检测引擎）。
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { KEY_HEADER, SERVICE, defaultConfigDir, startService } from "./lib/server.mjs";
+import { KEY_HEADER, SERVICE, defaultConfigDir } from "./lib/server.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PAGE_FILE = join(here, "page", "data.js");
@@ -151,8 +152,7 @@ function update(mutate) {
 
 /* ───────── 本地服务：找它，或者起它 ───────── */
 
-let own = null; // 本进程 startService 的返回值
-let starting = null;
+let starting = null; // 正在拉起独立服务子进程（本进程内去重）
 let target = null; // { port, key }：能通过口令校验的那个实例
 
 function readState(dataDir) {
@@ -223,32 +223,48 @@ async function resolveTarget(ctx) {
     return { port, key: String(saved.key), reused: true };
   }
 
+  // 服务必须跑在独立子进程里，不能跑在插件宿主进程里：
+  // 页面每次 options.set 都会让 Magpie 重启插件、回收旧宿主，宿主里的服务跟着被杀，
+  // 正在跑的检测就被标成“已中断”（实测 1.7~5 秒就中断）。detached 子进程不受宿主重启影响，
+  // 它启动后把端口+口令写进 1api-bridge.json（见 serve.mjs），这里轮询等它就绪。
   if (!starting) {
-    starting = startService({
-      port: ctx.port,
-      configDir: ctx.configDir,
-      dataDir: ctx.dataDir,
-      log: ctx.log,
-    }).then((value) => {
-      own = value;
-      return value;
-    }, (error) => {
-      starting = null;
-      throw error;
-    });
+    starting = (async () => {
+      mkdirSync(ctx.dataDir, { recursive: true });
+      const lockFile = join(ctx.dataDir, "1api-spawn.lock");
+      let spawned = false;
+      try {
+        writeFileSync(lockFile, String(process.pid), { flag: "wx" });
+        spawned = true;
+      } catch {
+        try { if (Date.now() - statSync(lockFile).mtimeMs > 30000) { rmSync(lockFile, { force: true }); writeFileSync(lockFile, String(process.pid), { flag: "wx" }); spawned = true; } } catch {}
+      }
+      if (spawned) {
+        try {
+          const logFd = openSync(join(ctx.dataDir, "1api-service.log"), "a");
+          const child = spawn(process.execPath, [join(here, "serve.mjs"), "--port", String(ctx.port), "--config", ctx.configDir, "--data", ctx.dataDir], {
+            detached: true, stdio: ["ignore", logFd, logFd], cwd: here,
+          });
+          child.unref();
+          ctx.log("info", `spawned detached fingerprint service pid=${child.pid} port=${ctx.port}`);
+        } finally {
+          setTimeout(() => { try { rmSync(lockFile, { force: true }); } catch {} }, 15000).unref?.();
+        }
+      }
+      for (let i = 0; i < 40; i++) {
+        await sleep(500);
+        const nowSaved = readState(ctx.dataDir);
+        const reply = await ping(ctx.port);
+        if (reply?.role === "primary" && nowSaved?.key && (await authorized(ctx.port, String(nowSaved.key)))) {
+          return { port: ctx.port, key: String(nowSaved.key), reused: false };
+        }
+        if (reply && reply.role !== "primary" && Number(reply.primary?.port) > 0 && nowSaved?.key && (await authorized(Number(reply.primary.port), String(nowSaved.key)))) {
+          return { port: Number(reply.primary.port), key: String(nowSaved.key), reused: true };
+        }
+      }
+      return null;
+    })().finally(() => { starting = null; });
   }
-  const service = await starting;
-  if (service.role === "primary") {
-    writeState(ctx.dataDir, { port: service.port, key: service.key, pid: process.pid, at: Date.now() });
-    return { port: service.port, key: service.key, reused: false };
-  }
-  // 待命实例：主实例（多半是上一个宿主进程起的）拿着数据目录。等它退，或者等自己接管。
-  const reply = await ping(service.port);
-  const primaryPort = Number(reply?.primary?.port) || 0;
-  if (primaryPort && saved?.key && (await authorized(primaryPort, String(saved.key)))) {
-    return { port: primaryPort, key: String(saved.key), reused: true };
-  }
-  return null;
+  return starting;
 }
 
 async function ensureTarget(ctx, refresh = false) {
@@ -598,31 +614,11 @@ async function handler(input, options) {
   return {};
 }
 
-// 两种入口形状都导出：原插件用 default 对象里的 server，workbuddy 那类插件直接导出函数。
-// 两个都被调用也没关系：同一个进程里服务只起一次，同一个 request id 只执行一次。
 const plugin = async (input, options) => handler(input, options);
 
+// 只导出这一个对象：入口导出的每个函数都会被 magpie 当作插件调用（原插件注释），
+// 多导出会让宿主重复调用、加速旧宿主回收。
 export default {
   id: "magpie-fingerprint-lab-1api",
   server: plugin,
-};
-
-export const FingerprintLab1ApiPlugin = plugin;
-// 只给本地验证用（verify 脚本）：看数据、收事件、关服务。
-export const __bridge = {
-  readData,
-  writeData,
-  resolveTarget,
-  ensureTarget,
-  handleRequest,
-  writeSnapshot,
-  queueEvent,
-  stop: async () => {
-    target = null;
-    starting = null;
-    streamAbort?.abort();
-    streamAbort = null;
-    await own?.close?.();
-    own = null;
-  },
 };
