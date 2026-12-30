@@ -381,7 +381,9 @@ async function handleRequest(ctx, request) {
 
   // 先在 data.js 里“认领”：别的宿主进程（重启前后）看到这个 id 就不会再执行一遍。
   const claimed = await update((data) => {
-    if (data.responses[id] || data.claims[id]) return false;
+    if (data.responses[id]) return false;
+    // claim 超过 20 秒还没结果 = 接手的宿主已被回收，允许重发接管（否则同 id 永远卡死）。
+    if (data.claims[id] && Date.now() - Number(data.claims[id]) < 20000) return false;
     data.claims[id] = Date.now();
     return true;
   });
@@ -588,11 +590,10 @@ function startBackground(ctx) {
       if (found) writeSnapshot(ctx).catch(() => {});
     }).catch((error) => ctx.log("error", `looking for the service failed: ${messageOf(error)}`));
   }, RETRY_MS * 2);
-  retry.unref?.();
+  // 不 unref：信箱宿主需要常驻，进程自然退出后 options.set 唤不醒它，页面会一直“连接中”。
   const snapshot = setInterval(() => {
     writeSnapshot(ctx).catch((error) => ctx.log("error", `snapshot failed: ${messageOf(error)}`));
   }, SNAPSHOT_EVERY_MS);
-  snapshot.unref?.();
   startStream(ctx);
 }
 
@@ -608,12 +609,16 @@ async function handler(input, options) {
   if (Array.isArray(options?.requests)) options.requests.forEach(pushReq);
   if (options?.request) pushReq(options.request);
   const list = [...byId.values()];
+  const jobs = [];
   for (const request of list) {
     const id = request && typeof request === "object" && typeof request.id === "string" ? request.id : "";
     if (id && ID_OK.test(id) && id !== lastId && !handled.has(id)) {
-      handleRequest(ctx, request).catch((error) => ctx.log("error", `request ${id} failed: ${messageOf(error)}`));
+      jobs.push(handleRequest(ctx, request).catch((error) => ctx.log("error", `request ${id} failed: ${messageOf(error)}`)));
     }
   }
+  // 等请求处理完再返回（最多 25 秒）：宿主一返回就可能被 magpie 回收，
+  // 不等的话 claim 写了、结果没写，页面只能干等超时。
+  if (jobs.length) await Promise.race([Promise.all(jobs), sleep(25000)]);
 
   // 启动时把首屏快照准备好（最多等 8 秒，别把 Magpie 的插件调用拖住），页面一打开就有数据可读。
   try {
