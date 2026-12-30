@@ -38,6 +38,10 @@ async function sendBatch(requests) {
     if (wait > 0) await sleep(wait);
     try {
       const current = await window.magpie.options.get().catch(() => ({}));
+      // 清掉过期页面留下的 slot，避免 options 无限膨胀、每次 set 都带着一堆旧信箱。
+      for (const [k, v] of Object.entries(current || {})) {
+        if (k.startsWith("slot_") && k !== slotKey && Array.isArray(v) && v.every((r) => !r?.at || Date.now() - r.at > 10 * 60 * 1000)) delete current[k];
+      }
       lastSet = Date.now();
       const stamped = requests.map((r) => ({ ...r, at: Date.now() }));
       await window.magpie.options.set({ ...current, [slotKey]: stamped, request: stamped[0], requests: stamped });
@@ -82,7 +86,7 @@ async function flush() {
     for (const [id, b] of [...remaining]) {
       if (Date.now() > b.deadline) { remaining.delete(id); b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0)); }
     }
-    if (remaining.size && sent && Date.now() - lastSend > 4000) trySend(); // 被双开页面冲掉时自愈
+    if (remaining.size && sent && Date.now() - lastSend > 7000) trySend(); // 被双开页面冲掉时自愈
   }
   for (const b of remaining.values()) b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0));
 }
@@ -210,17 +214,50 @@ export function listOf(data, name) {
   return null;
 }
 
-// 事件改为轮询 bootstrap 刷新（信箱版无 SSE）。
+// 首屏快照：宿主定期把 bootstrap 写进 data.js，页面打开先用它渲染，
+// 不等信箱往返（宿主被回收时信箱可能长时间没人接，快照至少能让界面打开）。
+export function snapshotBootstrap() {
+  const snap = globalThis.FPLAB_DATA?.bootstrap;
+  return snap?.data && Array.isArray(snap.data.providers) ? snap.data : null;
+}
+
+// 事件：轮询 data.js 的快照/事件（不抢信箱），另每分钟走一次信箱 bootstrap 刷新兼唤醒宿主。
 export function connectEvents(onEvent, onStatus) {
   let stopped = false;
-  onStatus?.("open", { first: true });
+  let lastSeq = Number(globalThis.FPLAB_DATA?.seq) || 0;
+  let lastEventSeq = Number(globalThis.FPLAB_DATA?.eventSeq) || 0;
+  let lastBootstrapAt = Number(globalThis.FPLAB_DATA?.bootstrap?.at) || 0;
+  const fresh = () => {
+    const gen = Date.parse(globalThis.FPLAB_DATA?.generated || "") || 0;
+    return gen && Date.now() - gen < 90000;
+  };
+  onStatus?.(fresh() ? "open" : "retry", { first: true });
+  const poll = setInterval(async () => {
+    if (stopped || document.hidden) return;
+    const state = await loadData();
+    if (!state || stopped) return;
+    if (Number(state.seq) !== lastSeq) {
+      lastSeq = Number(state.seq) || lastSeq;
+      for (const ev of state.events || []) {
+        if (Number(ev.seq) > lastEventSeq) { lastEventSeq = Number(ev.seq); onEvent(ev.name, ev.data); }
+      }
+      const at = Number(state.bootstrap?.at) || 0;
+      if (at > lastBootstrapAt && state.bootstrap?.data) {
+        lastBootstrapAt = at;
+        const data = state.bootstrap.data;
+        if (Array.isArray(data.providers)) onEvent("providers", { providers: data.providers, providerOrder: data.providerOrder, groups: data.groups, hiddenProviders: data.hiddenProviders });
+        if (Array.isArray(data.activeRuns)) for (const run of data.activeRuns) onEvent("run", run);
+      }
+    }
+    onStatus?.(fresh() ? "open" : "retry", {});
+  }, 5000);
   const timer = setInterval(async () => {
-    if (stopped || document.hidden || pending.length) return; // 有写操作在途时不抢信箱
+    if (stopped || document.hidden || pending.length) return;
     try {
       const data = await request("GET", "bootstrap");
       if (!stopped && Array.isArray(data?.providers)) onEvent("providers", { providers: data.providers, providerOrder: data.providerOrder, groups: data.groups, hiddenProviders: data.hiddenProviders });
       if (!stopped && Array.isArray(data?.activeRuns)) for (const run of data.activeRuns) onEvent("run", run);
     } catch {}
   }, 60000);
-  return () => { stopped = true; clearInterval(timer); onStatus?.("closed"); };
+  return () => { stopped = true; clearInterval(poll); clearInterval(timer); onStatus?.("closed"); };
 }
