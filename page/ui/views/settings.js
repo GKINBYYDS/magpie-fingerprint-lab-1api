@@ -512,6 +512,7 @@ function openOverrideEditor(existing) {
   paintLangHint();
   const langField = field(t("override.langs"), h("div", { class: "stack gap-4" }, langBoxes, langHint));
   const note = h("input", { class: "input", type: "text", value: draft.note || "", maxLength: 120, placeholder: t("override.note.placeholder") });
+  const saveError = h("p", { class: "note warn", role: "alert", hidden: true });
 
   const dlg = dialog({
     title: existing ? t("override.edit") : t("override.add"), cls: "wide",
@@ -522,6 +523,7 @@ function openOverrideEditor(existing) {
       grid,
       langField,
       field(t("override.note"), note),
+      saveError,
     ],
     footer: [button(t("common.cancel"), { onClick: () => dlg.close() }), button(t("common.save"), { variant: "primary", onClick: async () => {
       const patch = {};
@@ -539,11 +541,16 @@ function openOverrideEditor(existing) {
         return;
       }
       if (!Object.keys(patch).length) {
+        saveError.hidden = false;
+        saveError.textContent = t("override.needPatch");
         toast(t("override.needPatch"), "error");
         return;
       }
+      saveError.hidden = true;
       const body = { providerId: provider.value, model: scope === "model" ? glob.value.trim() : "", patch, note: note.value.trim() };
-      const saved = existing ? await api.updateOverride(existing.id, body) : await api.createOverride(body);
+      let saved;
+      try { saved = existing ? await api.updateOverride(existing.id, body) : await api.createOverride(body); }
+      catch (error) { saveError.hidden = false; saveError.textContent = String(error?.message || error); return; }
       applyItem("overrides", saved, "override");
       // 新规则由服务端决定插在哪（供应商级接在供应商级后面）：重新取一次列表，顺序以服务端为准。
       if (!existing) setList("overrides", await api.listOverrides().catch(() => null));
