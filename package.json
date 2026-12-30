@@ -1,47 +1,71 @@
 {
-  "description": "模型指纹检测（1API 版）：照抄 magpie-fingerprint-lab 界面，绕门户沙箱 cookie，options 信箱 + data.js 回包，转发到原插件本地服务。",
+  "name": "magpie-fingerprint-lab-1api",
+  "version": "0.1.6-1api.1",
+  "description": "1API 沙箱版的模型指纹检测：功能照抄 magpie-fingerprint-lab（检测记录、定时检测、信任看板、趋势对比、客户端预设），页面不跳转本地服务，改走 magpie.options + page/data.js 通道。Model fingerprint detection for magpie providers, hosted-sandbox edition.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "serve.mjs",
+    "lib",
+    "page",
+    "ui",
+    "vendor",
+    "tools",
+    "README_zh.md",
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "start": "node serve.mjs",
+    "build": "node tools/build-page.mjs"
+  },
   "engines": {
     "magpie": ">=0.1.1340"
   },
-  "files": [
-    "index.mjs",
-    "server.mjs",
-    "vendor",
-    "page",
-    "!page/data.js",
-    "LICENSE"
-  ],
   "keywords": [
     "magpie",
     "magpie-page",
     "magpie-plugin",
-    "fingerprint"
+    "1api",
+    "llm",
+    "fingerprint",
+    "model-detection"
   ],
   "license": "MIT",
   "magpie": {
-    "name": "模型指纹检测·1API",
-    "options": {
-      "port": 3498,
-      "request": null
+    "name": "模型指纹检测（1API 沙箱版）",
+    "summary": {
+      "en": "Fingerprint the models behind your magpie providers, for hosted sandboxes without a local page service: history, scheduled checks, a trust board, trends, and Claude Code / Codex client presets.",
+      "zh": "检测 magpie 供应商背后到底是哪个模型（1API 沙箱版，页面不依赖本地服务地址）：检测记录、定时检测、信任看板、趋势对比，以及 Claude Code / Codex 客户端预设。"
     },
     "page": {
-      "file": "page/index.html",
-      "icon": "page/icon.svg",
       "title": "Fingerprint Lab",
       "titles": {
-        "en": "Fingerprint Lab",
-        "zh": "模型指纹检测·1API",
-        "zh-TW": "模型指紋檢測·1API"
+        "en": "Fingerprint Lab (1API)",
+        "zh": "模型指纹检测（1API）",
+        "zh-TW": "模型指紋檢測（1API）"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "actions": [
+      {
+        "id": "detect",
+        "menu": "provider",
+        "title": "Fingerprint",
+        "titles": {
+          "zh": "指纹检测",
+          "zh-TW": "指紋檢測"
+        }
       }
+    ],
+    "options": {
+      "port": 3498,
+      "dataDir": ""
     },
     "permissions": [],
-    "summary": {
-      "en": "1API portal build of Fingerprint Lab.",
-      "zh": "1API 门户专用版：界面与原版一致，通过 options 信箱转发到原插件服务，绕开沙箱 cookie 问题。"
-    }
-  },
-  "main": "./index.mjs",
-  "name": "magpie-fingerprint-lab-1api",
-  "type": "module",
-  "version": "0.1.6-1api.2"
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTEyMTIiLz48ZyBzdHJva2U9IiM4YjljZmYiIHN0cm9rZS1saW5lY2FwPSJidXR0Ij48cGF0aCBkPSJNMTQgMjB2MjQiIHN0cm9rZS13aWR0aD0iMS41Ii8+PHBhdGggZD0iTTIwIDE2djMyIiBzdHJva2Utd2lkdGg9IjMiLz48cGF0aCBkPSJNMjYgMjJ2MjAiIHN0cm9rZS13aWR0aD0iMS41Ii8+PHBhdGggZD0iTTMyIDEydjQwIiBzdHJva2Utd2lkdGg9IjUiLz48cGF0aCBkPSJNMzggMTh2MjgiIHN0cm9rZS13aWR0aD0iMyIvPjxwYXRoIGQ9Ik00NCAyNHYxNiIgc3Ryb2tlLXdpZHRoPSIxLjUiLz48cGF0aCBkPSJNNTAgMjB2MjQiIHN0cm9rZS13aWR0aD0iMyIvPjwvZz48L3N2Zz4="
+  }
 }
