@@ -1,0 +1,47 @@
+{
+  "description": "模型指纹检测（1API 版）：照抄 magpie-fingerprint-lab 界面，绕门户沙箱 cookie，options 信箱 + data.js 回包，转发到原插件本地服务。",
+  "engines": {
+    "magpie": ">=0.1.1340"
+  },
+  "files": [
+    "index.mjs",
+    "server.mjs",
+    "vendor",
+    "page",
+    "!page/data.js",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-page",
+    "magpie-plugin",
+    "fingerprint"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "模型指纹检测·1API",
+    "options": {
+      "port": 3498,
+      "request": null
+    },
+    "page": {
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "title": "Fingerprint Lab",
+      "titles": {
+        "en": "Fingerprint Lab",
+        "zh": "模型指纹检测·1API",
+        "zh-TW": "模型指紋檢測·1API"
+      }
+    },
+    "permissions": [],
+    "summary": {
+      "en": "1API portal build of Fingerprint Lab.",
+      "zh": "1API 门户专用版：界面与原版一致，通过 options 信箱转发到原插件服务，绕开沙箱 cookie 问题。"
+    }
+  },
+  "main": "./index.mjs",
+  "name": "magpie-fingerprint-lab-1api",
+  "type": "module",
+  "version": "0.1.6-1api.2"
+}
