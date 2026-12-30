@@ -20,7 +20,7 @@ const VIEWS = { detect, caps, board, history, schedules, settings };
 const NAV = ["detect", "caps", "board", "history", "schedules", "settings"];
 
 /* ── URL 参数（只在首次加载读一次） ── */
-const params = new URLSearchParams(globalThis.FPLAB_PARAMS || location.search);
+const params = new URLSearchParams(location.search);
 state.params = {
   theme: params.get("theme") === "dark" ? "dark" : params.get("theme") === "light" ? "light" : "",
   lang: params.get("lang") === "en" ? "en" : params.get("lang") === "zh" ? "zh" : "",
