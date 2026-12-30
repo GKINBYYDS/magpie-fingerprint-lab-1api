@@ -28,7 +28,7 @@ try {
   mkdirSync(dataDir, { recursive: true });
   const file = join(dataDir, "1api-bridge.json");
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ port: service.port, key: service.key, pid: process.pid, at: Date.now() }), { mode: 0o600 });
+  writeFileSync(tmp, JSON.stringify({ port: service.port, key: service.key, pid: process.pid, version: service.version || null, at: Date.now() }), { mode: 0o600 });
   renameSync(tmp, file);
 } catch {}
 console.log(`[fingerprint-lab-1api] open ${service.url}`);
