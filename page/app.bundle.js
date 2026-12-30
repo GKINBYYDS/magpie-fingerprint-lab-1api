@@ -1306,6 +1306,9 @@
       if (wait > 0) await sleep(wait);
       try {
         const current2 = await window.magpie.options.get().catch(() => ({}));
+        for (const [k, v] of Object.entries(current2 || {})) {
+          if (k.startsWith("slot_") && k !== slotKey && Array.isArray(v) && v.every((r) => !r?.at || Date.now() - r.at > 10 * 60 * 1e3)) delete current2[k];
+        }
         lastSet = Date.now();
         const stamped = requests.map((r) => ({ ...r, at: Date.now() }));
         await window.magpie.options.set({ ...current2, [slotKey]: stamped, request: stamped[0], requests: stamped });
@@ -1353,7 +1356,7 @@
           b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0));
         }
       }
-      if (remaining.size && sent && Date.now() - lastSend > 4e3) trySend();
+      if (remaining.size && sent && Date.now() - lastSend > 7e3) trySend();
     }
     for (const b of remaining.values()) b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0));
   }
@@ -1470,9 +1473,42 @@
     if (data2 && Array.isArray(data2[name])) return data2[name];
     return null;
   }
+  function snapshotBootstrap() {
+    const snap = globalThis.FPLAB_DATA?.bootstrap;
+    return snap?.data && Array.isArray(snap.data.providers) ? snap.data : null;
+  }
   function connectEvents(onEvent, onStatus) {
     let stopped = false;
-    onStatus?.("open", { first: true });
+    let lastSeq = Number(globalThis.FPLAB_DATA?.seq) || 0;
+    let lastEventSeq = Number(globalThis.FPLAB_DATA?.eventSeq) || 0;
+    let lastBootstrapAt = Number(globalThis.FPLAB_DATA?.bootstrap?.at) || 0;
+    const fresh = () => {
+      const gen = Date.parse(globalThis.FPLAB_DATA?.generated || "") || 0;
+      return gen && Date.now() - gen < 9e4;
+    };
+    onStatus?.(fresh() ? "open" : "retry", { first: true });
+    const poll = setInterval(async () => {
+      if (stopped || document.hidden) return;
+      const state2 = await loadData();
+      if (!state2 || stopped) return;
+      if (Number(state2.seq) !== lastSeq) {
+        lastSeq = Number(state2.seq) || lastSeq;
+        for (const ev of state2.events || []) {
+          if (Number(ev.seq) > lastEventSeq) {
+            lastEventSeq = Number(ev.seq);
+            onEvent(ev.name, ev.data);
+          }
+        }
+        const at = Number(state2.bootstrap?.at) || 0;
+        if (at > lastBootstrapAt && state2.bootstrap?.data) {
+          lastBootstrapAt = at;
+          const data2 = state2.bootstrap.data;
+          if (Array.isArray(data2.providers)) onEvent("providers", { providers: data2.providers, providerOrder: data2.providerOrder, groups: data2.groups, hiddenProviders: data2.hiddenProviders });
+          if (Array.isArray(data2.activeRuns)) for (const run of data2.activeRuns) onEvent("run", run);
+        }
+      }
+      onStatus?.(fresh() ? "open" : "retry", {});
+    }, 5e3);
     const timer = setInterval(async () => {
       if (stopped || document.hidden || pending.length) return;
       try {
@@ -1484,6 +1520,7 @@
     }, 6e4);
     return () => {
       stopped = true;
+      clearInterval(poll);
       clearInterval(timer);
       onStatus?.("closed");
     };
@@ -11190,11 +11227,24 @@
     renderShell();
     titleEl.textContent = t("app.title");
     mount(viewEl, h("div", { class: "view-inner" }, skeleton(8)));
-    try {
-      applyBootstrap(await api.bootstrap());
-    } catch (error) {
-      mount(viewEl, h("div", { class: "view-inner" }, errorState(t("err.bootstrap"), error, boot)));
-      return;
+    const snap = snapshotBootstrap();
+    if (snap) {
+      applyBootstrap(snap);
+      api.bootstrap().then((data2) => {
+        applyBootstrap(data2);
+        state.conn = "open";
+        paintConn();
+      }).catch(() => {
+        state.conn = "retry";
+        paintConn();
+      });
+    } else {
+      try {
+        applyBootstrap(await api.bootstrap());
+      } catch (error) {
+        mount(viewEl, h("div", { class: "view-inner" }, errorState(t("err.bootstrap"), error, boot)));
+        return;
+      }
     }
     local.set("theme", state.settings.theme || "auto");
     local.set("lang", state.settings.lang || "auto");
