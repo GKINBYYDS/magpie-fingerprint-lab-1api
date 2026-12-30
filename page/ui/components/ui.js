@@ -700,7 +700,7 @@ export function kvEditor(initial = {}, { keyPlaceholder, valuePlaceholder, addLa
 
 /* ───────── 三种状态 ───────── */
 export function skeleton(rows = 6, widths = [18, 30, 14, 22]) {
-  return h("div", { class: "list", "aria-busy": "true", "aria-label": t("common.loading") },
+  return h("div", { class: "list", "aria-busy": "true", "aria-label": t("common.loading") }, h("p", { class: "note", style: "padding:12px", text: t("common.loading") }),
     Array.from({ length: rows }, (_, r) => h("div", { class: "skel-row" },
       widths.map((width, i) => h("span", { class: "skel", style: { width: `${Math.max(8, width - ((r * 7 + i * 3) % 9))}%`, animationDelay: `${(r * 60) % 400}ms` } })))));
 }
