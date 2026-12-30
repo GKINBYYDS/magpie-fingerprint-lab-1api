@@ -1,7 +1,7 @@
 // 入口：读 URL 参数 → 拉 bootstrap → 画外壳（左栏 + 顶栏）→ hash 路由 → 接 SSE。
 import { h, icon, brandMark, mount as fill } from "./dom.js";
 import { t } from "./i18n.js";
-import { api, connectEvents, prefetch, prefetchAll } from "./api.js";
+import { api, connectEvents, prefetch, prefetchAll, snapshotBootstrap } from "./api.js";
 import { state, on, emit, setRun, isActive, local, runSeenAt } from "./store.js";
 import { applyTheme, applyLang, resolveLang, saveSettings, setBank, checkBank, applyBootstrap, reloadBootstrap, applyItem, setList, applyProviders } from "./actions.js";
 import { sweepLineFields } from "./linefield.js";
@@ -227,11 +227,18 @@ async function boot() {
   renderShell();
   titleEl.textContent = t("app.title");
   fill(viewEl, h("div", { class: "view-inner" }, skeleton(8)));
-  try {
-    applyBootstrap(await api.bootstrap());
-  } catch (error) {
-    fill(viewEl, h("div", { class: "view-inner" }, errorState(t("err.bootstrap"), error, boot)));
-    return;
+  const snap = snapshotBootstrap();
+  if (snap) {
+    // 快照先行：界面立刻打开，信箱刷新在后台补最新数据；宿主不在时也不再“连接中加载失败”。
+    applyBootstrap(snap);
+    api.bootstrap().then((data) => { applyBootstrap(data); state.conn = "open"; paintConn(); }).catch(() => { state.conn = "retry"; paintConn(); });
+  } else {
+    try {
+      applyBootstrap(await api.bootstrap());
+    } catch (error) {
+      fill(viewEl, h("div", { class: "view-inner" }, errorState(t("err.bootstrap"), error, boot)));
+      return;
+    }
   }
   local.set("theme", state.settings.theme || "auto");
   local.set("lang", state.settings.lang || "auto");
