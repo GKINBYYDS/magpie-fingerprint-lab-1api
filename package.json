@@ -1,6 +1,6 @@
 {
   "name": "magpie-fingerprint-lab-1api",
-  "version": "0.1.6-1api.5",
+  "version": "0.1.6-1api.6",
   "description": "1API 沙箱版的模型指纹检测：功能照抄 magpie-fingerprint-lab（检测记录、定时检测、信任看板、趋势对比、客户端预设），页面不跳转本地服务，改走 magpie.options + page/data.js 通道。Model fingerprint detection for magpie providers, hosted-sandbox edition.",
   "type": "module",
   "main": "./index.mjs",

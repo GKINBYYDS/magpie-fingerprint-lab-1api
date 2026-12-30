@@ -601,7 +601,13 @@ async function handler(input, options) {
   if (!context) context = ctx;
   startBackground(ctx);
 
-  const list = Array.isArray(options?.requests) && options.requests.length ? options.requests : options?.request ? [options.request] : [];
+  // 双开页面各写 slot_<pageId> 分槽，全部合并、按 id 去重；过期信箱不重放写操作。
+  const byId = new Map();
+  const pushReq = (r) => { if (r && typeof r === "object" && typeof r.id === "string" && !byId.has(r.id) && (!r.at || Date.now() - r.at < 10 * 60 * 1000)) byId.set(r.id, r); };
+  for (const [key, value] of Object.entries(options || {})) if (key.startsWith("slot_") && Array.isArray(value)) value.forEach(pushReq);
+  if (Array.isArray(options?.requests)) options.requests.forEach(pushReq);
+  if (options?.request) pushReq(options.request);
+  const list = [...byId.values()];
   for (const request of list) {
     const id = request && typeof request === "object" && typeof request.id === "string" ? request.id : "";
     if (id && ID_OK.test(id) && id !== lastId && !handled.has(id)) {
