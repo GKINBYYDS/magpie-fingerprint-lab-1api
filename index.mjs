@@ -208,7 +208,14 @@ async function authorized(port, key) {
  *      等旧实例退出再接管；这段时间返回 null，由后台重试。
  */
 async function resolveTarget(ctx) {
-  const saved = readState(ctx.dataDir);
+  let saved = readState(ctx.dataDir);
+  // 插件更新后旧子进程还在跑旧代码：版本对不上就杀掉重起（它上面挂着的检测会标中断，
+  // 但那是更新瞬间的事；不杀的话新代码永远不生效）。
+  if (saved?.pid && saved.version !== VERSION) {
+    try { process.kill(Number(saved.pid), "SIGTERM"); } catch {}
+    saved = null;
+    await sleep(1000);
+  }
   const ports = [...new Set([Number(saved?.port) || 0, ctx.port].filter((value) => value > 0))];
   for (const candidate of ports) {
     const reply = await ping(candidate);
