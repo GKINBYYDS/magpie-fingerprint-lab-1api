@@ -1266,16 +1266,33 @@
   }
 
   // page/ui/api.js
-  var SNAPSHOT_FRESH_MS = 3e4;
-  var SEND_TIMEOUT_MS = 1e4;
-  var RESPONSE_TIMEOUT_MS = 12e4;
-  var UNDELIVERED_GRACE_MS = 8e3;
-  var RECOVER_WAIT_MS = 3e4;
-  var MAX_REQUEST_AGE_MS = 10 * 6e4;
-  var POLL_ACTIVE_MS = 1500;
-  var POLL_IDLE_MS = 4e3;
-  var POLL_HIDDEN_MS = 8e3;
-  var DATA_TIMEOUT_MS = 1e4;
+  var seq = 0;
+  var lastSet = 0;
+  var pending = [];
+  var flushTimer = null;
+  var sendChain = Promise.resolve();
+  var pageId = Math.random().toString(36).slice(2, 10);
+  var slotKey = `slot_${pageId}`;
+  var cache = /* @__PURE__ */ new Map();
+  var inflight = /* @__PURE__ */ new Map();
+  var TTL = { bootstrap: 15e3, board: 3e4, caps: 3e4, schedules: 3e4, presets: 3e4, overrides: 3e4, bank: 3e4, notify: 3e4, autooff: 3e4, runs: 15e3, trends: 3e4 };
+  var ttlOf = (path) => TTL[path.split("/")[0]] || 0;
+  var sleep = (ms2) => new Promise((r) => setTimeout(r, ms2));
+  function loadData() {
+    return new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = `data.js?t=${Date.now()}`;
+      script.onload = () => {
+        script.remove();
+        resolve(globalThis.FPLAB_DATA || globalThis.FPLAB || null);
+      };
+      script.onerror = () => {
+        script.remove();
+        resolve(null);
+      };
+      document.head.append(script);
+    });
+  }
   var ApiError = class extends Error {
     constructor(message, status) {
       super(message);
@@ -1283,404 +1300,118 @@
       this.status = status;
     }
   };
-  var bridgeOf = () => {
-    try {
-      return globalThis.window?.magpie || globalThis.magpie || null;
-    } catch {
-      return null;
-    }
-  };
-  var dataOf = () => {
-    try {
-      const value = globalThis.FPLAB_DATA;
-      return value && typeof value === "object" ? value : null;
-    } catch {
-      return null;
-    }
-  };
-  var docOf = () => typeof document === "undefined" ? null : document;
-  var abortError = () => {
-    try {
-      return new DOMException("The operation was aborted.", "AbortError");
-    } catch {
-      return Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
-    }
-  };
-  async function within(operation, ms2) {
-    let timer;
-    try {
-      return await Promise.race([
-        Promise.resolve().then(() => operation),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error("timeout")), ms2);
-        })
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  var newId = () => {
-    const random = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-    return `p${random}`;
-  };
-  var queryKey = (query) => {
-    if (!query || typeof query !== "object") return "";
-    return Object.entries(query).filter(([, value]) => value !== void 0 && value !== null && value !== "").map(([name, value]) => `${name}=${String(value)}`).sort().join("&");
-  };
-  var wireOf = (entry) => ({
-    id: entry.id,
-    method: entry.method,
-    path: entry.path,
-    ...entry.body === void 0 ? {} : { body: entry.body },
-    ...entry.query === void 0 ? {} : { query: entry.query },
-    at: entry.at
-  });
-  var loading = null;
-  var loads = 0;
-  function loadData(timeoutMs = DATA_TIMEOUT_MS) {
-    if (loading) return loading;
-    const doc = docOf();
-    if (!doc) return Promise.resolve(false);
-    loading = new Promise((resolve) => {
-      const script = doc.createElement("script");
-      let settled = false;
-      const finish = (ok) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          script.remove();
-        } catch {
-        }
-        loading = null;
-        resolve(ok);
-      };
-      const timer = setTimeout(() => finish(false), timeoutMs);
-      script.async = true;
-      script.src = `data.js?t=${Date.now()}-${++loads}`;
-      script.onload = () => finish(true);
-      script.onerror = () => finish(false);
-      (doc.head || doc.documentElement || doc.body).appendChild(script);
-    });
-    return loading;
-  }
-  var pending = /* @__PURE__ */ new Map();
-  var queue = [];
-  var active = null;
-  var pumping = false;
-  var restoreGate = Promise.resolve();
-  function makeEntry({ id, method, path, body, query, at }) {
-    let resolve;
-    let reject;
-    const promise = new Promise((one, two) => {
-      resolve = one;
-      reject = two;
-    });
-    let answer;
-    const answered = new Promise((done) => {
-      answer = done;
-    });
-    return { id, method, path, body, query, at, promise, resolve, reject, answered, answer, done: false, recovered: false };
-  }
-  function remember(entry) {
-    try {
-      if (typeof history === "undefined") return;
-      history.replaceState({ ...history.state || {}, fplabPending: wireOf(entry) }, "");
-    } catch {
-    }
-  }
-  function forget() {
-    try {
-      if (typeof history === "undefined" || !history.state?.fplabPending) return;
-      history.replaceState({ ...history.state, fplabPending: null }, "");
-    } catch {
-    }
-  }
-  function respond(entry, hit) {
-    const status = Number(hit.status) || 0;
-    const data2 = hit.data === void 0 ? null : hit.data;
-    if (status >= 200 && status < 300) {
-      entry.resolve(data2);
-      return;
-    }
-    const message = status === 0 ? hit.error || "network" : data2 && data2.error || hit.error || `HTTP ${status}`;
-    entry.reject(new ApiError(message, status));
-  }
-  function deliverResponses(data2) {
-    const responses = data2.responses && typeof data2.responses === "object" ? data2.responses : null;
-    if (!responses) return;
-    for (const entry of [...pending.values()]) {
-      const hit = responses[entry.id];
-      if (hit && hit.id === entry.id) entry.answer(hit);
-    }
-  }
-  async function deliver(entry) {
-    let delivered = false;
-    let failure = null;
-    if (entry.recovered) {
-    } else {
+  async function sendBatch(requests) {
+    for (let attempt = 0; ; attempt += 1) {
+      const wait = lastSet + 400 - Date.now();
+      if (wait > 0) await sleep(wait);
       try {
-        const options = bridgeOf()?.options;
-        if (!options || typeof options.set !== "function") {
-          failure = new ApiError("this page is not running inside magpie (magpie.options is missing)", 0);
-        } else {
-          let saved = {};
-          try {
-            const got = await within(options.get ? options.get() : {}, SEND_TIMEOUT_MS);
-            if (got && typeof got === "object") saved = got;
-          } catch {
-          }
-          try {
-            await within(options.set({ ...saved, request: wireOf(entry) }), SEND_TIMEOUT_MS);
-            delivered = true;
-          } catch (error) {
-            failure = error;
-          }
-        }
+        const current2 = await window.magpie.options.get().catch(() => ({}));
+        lastSet = Date.now();
+        const stamped = requests.map((r) => ({ ...r, at: Date.now() }));
+        await window.magpie.options.set({ ...current2, [slotKey]: stamped, request: stamped[0], requests: stamped });
+        return;
       } catch (error) {
-        failure = error;
-      }
-      remember(entry);
-    }
-    const budget = entry.recovered ? RECOVER_WAIT_MS : delivered ? RESPONSE_TIMEOUT_MS : UNDELIVERED_GRACE_MS;
-    let timer;
-    const hit = await Promise.race([
-      entry.answered,
-      new Promise((done) => {
-        timer = setTimeout(() => done(null), budget);
-      })
-    ]);
-    clearTimeout(timer);
-    pending.delete(entry.id);
-    forget();
-    if (entry.done) return;
-    if (hit) {
-      respond(entry, hit);
-      return;
-    }
-    if (entry.recovered) return;
-    if (!delivered) {
-      entry.reject(failure instanceof ApiError ? failure : new ApiError(failure?.message || "the request could not be handed to magpie", 0));
-      return;
-    }
-    entry.reject(new ApiError("the host did not answer in time", 0));
-  }
-  async function pump() {
-    if (pumping) return;
-    pumping = true;
-    try {
-      await restoreGate;
-      while (queue.length) {
-        const entry = queue.shift();
-        if (!pending.has(entry.id)) continue;
-        active = entry;
-        try {
-          await deliver(entry);
-        } finally {
-          active = null;
-        }
-      }
-    } finally {
-      pumping = false;
-    }
-  }
-  async function request(method, path, { body, query, signal } = {}) {
-    const upper = String(method || "GET").toUpperCase();
-    if (signal?.aborted) throw abortError();
-    if (upper === "GET") {
-      const key = `${upper} ${path}?${queryKey(query)}`;
-      for (const entry2 of pending.values()) {
-        if (!entry2.recovered && entry2.key === key && !entry2.done) return entry2.promise;
-      }
-    }
-    const entry = makeEntry({ id: newId(), method: upper, path, body, query, at: Date.now() });
-    entry.key = `${upper} ${path}?${queryKey(query)}`;
-    pending.set(entry.id, entry);
-    if (signal) {
-      signal.addEventListener?.("abort", () => {
-        if (entry.done) return;
-        entry.done = true;
-        const at = queue.indexOf(entry);
-        if (at >= 0) {
-          queue.splice(at, 1);
-          pending.delete(entry.id);
-        }
-        entry.reject(abortError());
-      }, { once: true });
-    }
-    queue.push(entry);
-    pump();
-    return entry.promise;
-  }
-  async function restore() {
-    let marker = null;
-    try {
-      marker = typeof history === "undefined" ? null : history.state?.fplabPending || null;
-    } catch {
-      marker = null;
-    }
-    let saved = null;
-    try {
-      const options = bridgeOf()?.options;
-      const got = options?.get ? await within(options.get(), SEND_TIMEOUT_MS) : null;
-      saved = got && typeof got === "object" ? got : null;
-    } catch {
-      saved = null;
-    }
-    const wire = marker?.id ? marker : saved?.request?.id ? saved.request : null;
-    if (!wire || typeof wire.id !== "string") return;
-    if (dataOf()?.responses?.[wire.id]) {
-      forget();
-      return;
-    }
-    const at = Number(wire.at);
-    const age = Date.now() - at;
-    if (!Number.isFinite(age) || age > MAX_REQUEST_AGE_MS) {
-      forget();
-      return;
-    }
-    const entry = makeEntry({
-      id: wire.id,
-      method: String(wire.method || "GET").toUpperCase(),
-      path: String(wire.path || ""),
-      body: wire.body,
-      query: wire.query,
-      at
-    });
-    entry.recovered = true;
-    entry.key = "";
-    entry.promise.catch(() => {
-    });
-    pending.set(entry.id, entry);
-    queue.unshift(entry);
-    pump();
-  }
-  var subscribers = /* @__PURE__ */ new Set();
-  var seenSeq = 0;
-  var seenEpoch = null;
-  var snapshotAt = 0;
-  var lastSeq = -1;
-  var fastUntil = 0;
-  function dispatchEvents(data2) {
-    const epoch = data2.epoch ?? null;
-    if (epoch !== seenEpoch) {
-      seenEpoch = epoch;
-      seenSeq = 0;
-    }
-    const events = Array.isArray(data2.events) ? data2.events : [];
-    for (const event of events) {
-      const seq2 = Number(event?.seq) || 0;
-      if (seq2 <= seenSeq) continue;
-      seenSeq = seq2;
-      for (const sub of [...subscribers]) {
-        try {
-          sub.onEvent?.(event.name, event.data);
-        } catch (error) {
-          console.error("[fplab] event handler", error);
-        }
+        if (attempt >= 5) throw error;
+        await sleep(1200);
       }
     }
   }
-  function dispatchSnapshot(data2) {
-    const snapshot = data2.bootstrap;
-    const at = Number(snapshot?.at) || 0;
-    if (!at || at === snapshotAt) return;
-    snapshotAt = at;
-    if (data2.stream?.ok === true) return;
-    const payload = snapshot.data;
-    if (!payload || typeof payload !== "object") return;
-    const emit2 = (name, value) => {
-      for (const sub of [...subscribers]) {
-        try {
-          sub.onEvent?.(name, value);
-        } catch (error) {
-          console.error("[fplab] event handler", error);
-        }
-      }
-    };
-    for (const run of payload.activeRuns || []) if (run?.id) emit2("run", run);
-    if (Array.isArray(payload.providers)) {
-      emit2("providers", {
-        providers: payload.providers,
-        providerOrder: payload.providerOrder,
-        groups: payload.groups,
-        hiddenProviders: payload.hiddenProviders,
-        magpie: payload.magpie
+  async function flush() {
+    flushTimer = null;
+    const batch = pending.splice(0, pending.length);
+    if (!batch.length) return;
+    const requests = batch.map(({ id, method, path, query, body }) => ({ id, method, path, query, body }));
+    const remaining = new Map(batch.map((b) => [b.id, b]));
+    const deadline = Math.max(...batch.map((b) => b.deadline));
+    let sent = false;
+    let lastSend = 0;
+    const trySend = () => {
+      lastSend = Date.now();
+      sendChain = sendChain.then(() => sendBatch(requests.filter((r) => remaining.has(r.id)))).then(() => {
+        sent = true;
+      }, (error) => {
+        for (const b of remaining.values()) b.reject(error);
+        remaining.clear();
       });
-    }
-    if (payload.bank) emit2("bank", { bank: payload.bank, sdk: payload.sdk });
-    if (Array.isArray(payload.schedules)) emit2("schedule", { schedules: payload.schedules });
-    if (payload.notify) emit2("notifySettings", { settings: payload.notify });
-    if (payload.autoOff) emit2("autoOff", { autoOff: payload.autoOff });
-  }
-  function afterData() {
-    const data2 = dataOf();
-    if (!data2) return;
-    deliverResponses(data2);
-    dispatchEvents(data2);
-    dispatchSnapshot(data2);
-    const seq2 = Number(data2.seq) || 0;
-    if (seq2 !== lastSeq) {
-      lastSeq = seq2;
-      fastUntil = Date.now() + 3e4;
-    }
-    if (data2.stream?.ok === true) fastUntil = Math.max(fastUntil, Date.now() + 1e4);
-  }
-  var pollTimer = 0;
-  function nextDelay() {
-    if (docOf()?.hidden) return POLL_HIDDEN_MS;
-    if (pending.size || Date.now() < fastUntil) return POLL_ACTIVE_MS;
-    return POLL_IDLE_MS;
-  }
-  function schedulePoll(delay) {
-    clearTimeout(pollTimer);
-    pollTimer = setTimeout(async () => {
-      try {
-        await loadData();
-        afterData();
-      } catch {
-      }
-      schedulePoll(nextDelay());
-    }, delay);
-  }
-  function connectEvents(onEvent, onStatus) {
-    const sub = { onEvent, onStatus };
-    subscribers.add(sub);
-    schedulePoll(0);
-    try {
-      onStatus?.("open", { first: true });
-    } catch (error) {
-      console.error("[fplab] status handler", error);
-    }
-    return () => {
-      subscribers.delete(sub);
-      try {
-        onStatus?.("closed");
-      } catch {
-      }
     };
+    trySend();
+    let delay = 50;
+    while (remaining.size && Date.now() < deadline) {
+      await sleep(delay);
+      delay = Math.min(delay * 1.5, 400);
+      const state2 = await loadData();
+      for (const [id, b] of [...remaining]) {
+        const reply = state2?.responses?.[id];
+        if (!reply) continue;
+        remaining.delete(id);
+        if (reply.status >= 200 && reply.status < 300) b.resolve(reply.data);
+        else b.reject(new ApiError(reply.data && reply.data.error || `HTTP ${reply.status}`, reply.status));
+      }
+      for (const [id, b] of [...remaining]) {
+        if (Date.now() > b.deadline) {
+          remaining.delete(id);
+          b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0));
+        }
+      }
+      if (remaining.size && sent && Date.now() - lastSend > 4e3) trySend();
+    }
+    for (const b of remaining.values()) b.reject(new ApiError("请求超时：宿主未回包（可重试）", 0));
+  }
+  function request(method, path, opts = {}) {
+    const isGet = method === "GET";
+    const key = isGet ? `${path}?${JSON.stringify(opts.query || {})}` : null;
+    if (isGet && ttlOf(path)) {
+      const hit = cache.get(key);
+      if (hit && Date.now() - hit.at < ttlOf(path)) return Promise.resolve(hit.data);
+      if (inflight.has(key)) return inflight.get(key);
+    }
+    if (!isGet) cache.clear();
+    const timeout = opts.timeout || (isGet ? 6e4 : 9e4);
+    const promise = new Promise((resolve, reject) => {
+      const id = `r${Date.now().toString(36)}${seq += 1}${Math.random().toString(36).slice(2, 8)}`;
+      pending.push({ id, method, path, query: opts.query, body: opts.body, resolve, reject, deadline: Date.now() + timeout });
+      if (!flushTimer) flushTimer = setTimeout(flush, 25);
+    });
+    if (isGet && ttlOf(path)) {
+      inflight.set(key, promise);
+      promise.then((data2) => cache.set(key, { at: Date.now(), data: data2 }), () => {
+      }).finally(() => inflight.delete(key));
+    }
+    return promise;
+  }
+  function prefetch(view) {
+    const jobs = {
+      detect: () => request("GET", "bootstrap"),
+      caps: () => request("GET", "caps"),
+      board: () => request("GET", "board"),
+      history: () => request("GET", "runs", { query: { providerId: "", model: "", groupId: "", verdict: "", origin: "", limit: 100 } }),
+      schedules: () => request("GET", "schedules"),
+      settings: () => request("GET", "bootstrap")
+    };
+    try {
+      jobs[view]?.().catch(() => {
+      });
+    } catch {
+    }
+  }
+  function prefetchAll() {
+    for (const v of ["board", "caps", "history", "schedules"]) prefetch(v);
   }
   var get = (path, query, signal) => request("GET", path, { query, signal });
   var post = (path, body = {}) => request("POST", path, { body });
   var patch = (path, body) => request("PATCH", path, { body });
   var del = (path) => request("DELETE", path);
   var enc = encodeURIComponent;
-  async function bootstrap() {
-    const snapshot = dataOf()?.bootstrap;
-    const at = Number(snapshot?.at) || 0;
-    if (snapshot?.data && at && Date.now() - at >= 0 && Date.now() - at <= SNAPSHOT_FRESH_MS) return snapshot.data;
-    return request("GET", "bootstrap");
-  }
   var api = {
-    bootstrap,
+    bootstrap: () => get("bootstrap"),
     patchSettings: (part) => patch("settings", part),
     getNotify: () => get("notify"),
     saveNotify: (body) => request("PUT", "notify", { body }),
-    testNotify: (channel) => post("notify/test", { channel }),
-    testProxy: (body) => post("proxy-test", body),
+    testNotify: (channel) => request("POST", "notify/test", { body: { channel }, timeout: 2e4 }),
+    testProxy: (body) => request("POST", "proxy-test", { body, timeout: 2e4 }),
     getAutoOff: () => get("autooff"),
     saveAutoOff: (body) => request("PUT", "autooff", { body }),
-    testAutoOff: (adminKey) => post("autooff/test", adminKey ? { adminKey } : {}),
+    testAutoOff: (adminKey) => request("POST", "autooff/test", { body: adminKey ? { adminKey } : {}, timeout: 2e4 }),
     autoOffEntry: (id, action) => post(`autooff/entries/${enc(id)}/${action}`),
     caps: () => get("caps"),
     capRun: (id) => get(`caps/${enc(id)}`),
@@ -1739,10 +1470,23 @@
     if (data2 && Array.isArray(data2[name])) return data2[name];
     return null;
   }
-  if (docOf()) {
-    restoreGate = restore().catch(() => {
-    });
-    schedulePoll(POLL_ACTIVE_MS);
+  function connectEvents(onEvent, onStatus) {
+    let stopped = false;
+    onStatus?.("open", { first: true });
+    const timer = setInterval(async () => {
+      if (stopped || document.hidden || pending.length) return;
+      try {
+        const data2 = await request("GET", "bootstrap");
+        if (!stopped && Array.isArray(data2?.providers)) onEvent("providers", { providers: data2.providers, providerOrder: data2.providerOrder, groups: data2.groups, hiddenProviders: data2.hiddenProviders });
+        if (!stopped && Array.isArray(data2?.activeRuns)) for (const run of data2.activeRuns) onEvent("run", run);
+      } catch {
+      }
+    }, 6e4);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      onStatus?.("closed");
+    };
   }
 
   // page/ui/store.js
@@ -3377,8 +3121,8 @@
   }
 
   // page/ui/components/ui.js
-  var seq = 0;
-  var uid = (prefix = "u") => `${prefix}${++seq}`;
+  var seq2 = 0;
+  var uid = (prefix = "u") => `${prefix}${++seq2}`;
   var toastHost = null;
   function toast(message, kind = "info", { timeout } = {}) {
     if (!toastHost || !toastHost.isConnected) {
@@ -3595,7 +3339,7 @@
     let current2 = value;
     let pop = null;
     let handle = null;
-    let active2 = -1;
+    let active = -1;
     let shown = [];
     let typed = false;
     const all = () => (typeof options === "function" ? options() : options) || [];
@@ -3633,16 +3377,16 @@
         nodes.push(h("div", { class: "pop-empty", text: free && input.value.trim() ? t("combo.useTyped", { v: input.value.trim() }) : emptyText || t("combo.empty") }));
       }
       mount(pop, nodes);
-      active2 = shown.findIndex((option) => option.value === current2 && !option.disabled);
-      if (query) active2 = shown.findIndex((option) => !option.disabled);
+      active = shown.findIndex((option) => option.value === current2 && !option.disabled);
+      if (query) active = shown.findIndex((option) => !option.disabled);
       paintActive2();
       handle?.place();
     };
     const paintActive2 = () => {
-      [...pop.children].forEach((node, index) => node.classList.toggle("is-active", index === active2));
-      if (active2 >= 0 && shown[active2]) {
-        input.setAttribute("aria-activedescendant", `${listId}-${active2}`);
-        pop.children[active2]?.scrollIntoView({ block: "nearest" });
+      [...pop.children].forEach((node, index) => node.classList.toggle("is-active", index === active));
+      if (active >= 0 && shown[active]) {
+        input.setAttribute("aria-activedescendant", `${listId}-${active}`);
+        pop.children[active]?.scrollIntoView({ block: "nearest" });
       } else input.removeAttribute("aria-activedescendant");
     };
     const open = () => {
@@ -3694,17 +3438,17 @@
           return;
         }
         const step = event.key === "ArrowDown" ? 1 : -1;
-        let next = active2;
+        let next = active;
         for (let i = 0; i < shown.length; i++) {
           next = (next + step + shown.length) % shown.length;
           if (!shown[next].disabled) break;
         }
-        active2 = shown.length ? next : -1;
+        active = shown.length ? next : -1;
         paintActive2();
       } else if (event.key === "Enter") {
-        if (pop && active2 >= 0 && shown[active2] && !shown[active2].disabled) {
+        if (pop && active >= 0 && shown[active] && !shown[active].disabled) {
           event.preventDefault();
-          commit(shown[active2].value);
+          commit(shown[active].value);
         } else if (free && typed) {
           event.preventDefault();
           commit(input.value.trim());
@@ -4091,6 +3835,7 @@
     return h(
       "div",
       { class: "list", "aria-busy": "true", "aria-label": t("common.loading") },
+      h("p", { class: "note", style: "padding:12px", text: t("common.loading") }),
       Array.from({ length: rows }, (_, r) => h(
         "div",
         { class: "skel-row" },
@@ -4602,7 +4347,7 @@
         button(t("result.export"), { sm: true, variant: "ghost", icon: "download", onClick: () => exportRuns([run.id]) }),
         readOnly ? null : h("a", { class: "btn btn-ghost btn-sm", href: `#/history/${encodeURIComponent(run.id)}` }, icon("arrow", 14), h("span", { text: t("result.openHistory") }))
       );
-      const active2 = isActive(run);
+      const active = isActive(run);
       const { valid, total } = validSamples(run);
       const fallback = run.apiFallback?.from && run.apiFallback?.to ? t("result.apiFallback", { from: apiLabel(run.apiFallback.from), to: apiLabel(run.apiFallback.to) }) : "";
       const issue = protocolNotice(run);
@@ -4611,7 +4356,7 @@
         add(body, issue);
         return;
       }
-      if (active2) {
+      if (active) {
         add(body, h("p", { class: "note", text: t("result.running", { valid, total }) }));
         return;
       }
@@ -4799,18 +4544,18 @@
   }
   function adoptActive() {
     if (draft.batch) return;
-    const active2 = [...state.runs.values()].filter((run) => isActive(run) && !draft.dismissed.has(run.batchId || run.id));
-    if (!active2.length) return;
+    const active = [...state.runs.values()].filter((run) => isActive(run) && !draft.dismissed.has(run.batchId || run.id));
+    if (!active.length) return;
     const batchOf = (run) => run.batchId || run.id;
-    const newest = active2.reduce((a, b) => (b.createdAt || 0) > (a.createdAt || 0) ? b : a);
-    const members = (id) => active2.filter((run) => batchOf(run) === id);
+    const newest = active.reduce((a, b) => (b.createdAt || 0) > (a.createdAt || 0) ? b : a);
+    const members = (id) => active.filter((run) => batchOf(run) === id);
     const first = members(batchOf(newest));
     const checkup = checkupOf(first, batchOf(newest));
     if (!checkup) {
       draft.batch = { batchId: batchOf(newest), runIds: first.map((run) => run.id), revealed: /* @__PURE__ */ new Set() };
       draft.checkups = [];
     } else {
-      const ids = [...new Set(active2.map(batchOf))];
+      const ids = [...new Set(active.map(batchOf))];
       const checkups = ids.map((id) => checkupOf(members(id), id)).filter(Boolean).sort((a, b) => a.createdAt - b.createdAt);
       draft.checkups = checkups;
       draft.batch = { batchId: checkups[0].batchId, runIds: checkups.flatMap((item) => item.runIds), revealed: /* @__PURE__ */ new Set() };
@@ -4909,11 +4654,11 @@
     const running = () => batchRuns().some(isActive);
     const roundOf = (current2) => draft.round ?? currentRound(current2);
     const promptKey = (current2, round) => `${current2.id}:${round}`;
-    const slotKey = (current2, round, index) => `${current2?.id || "draft"}:${round}:${index}`;
+    const slotKey2 = (current2, round, index) => `${current2?.id || "draft"}:${round}:${index}`;
     const processing = (current2, round, index) => Boolean(isActive(current2) && (!current2.rounds?.[round] || isLiveStatus(sampleStatus(current2.rounds[round].samples?.[index]))));
     const slots = [0, 1, 2];
     function canEdit(index = null, current2 = run(), round = roundOf(current2)) {
-      return !draft.dispatching && !draft.loadingPrompts && !state.engineError && (index === null ? slots : [index]).every((slot) => !processing(current2, round, slot) && !draft.pendingSlots.has(slotKey(current2, round, slot)));
+      return !draft.dispatching && !draft.loadingPrompts && !state.engineError && (index === null ? slots : [index]).every((slot) => !processing(current2, round, slot) && !draft.pendingSlots.has(slotKey2(current2, round, slot)));
     }
     function shownPrompts(current2, round) {
       const originals = current2?.rounds?.[round]?.challenges || draft.challenges;
@@ -5213,8 +4958,8 @@
     async function exitCheckup(batchId) {
       const checkup = draft.checkups.find((item) => item.batchId === batchId);
       if (!checkup) return;
-      const active2 = checkup.runIds.map((id) => state.runs.get(id)).filter((item) => item && isActive(item));
-      const results = await Promise.allSettled(active2.map((item) => api.cancelRun(item.id)));
+      const active = checkup.runIds.map((id) => state.runs.get(id)).filter((item) => item && isActive(item));
+      const results = await Promise.allSettled(active.map((item) => api.cancelRun(item.id)));
       for (const result2 of results) if (result2.status === "rejected") toastError(result2.reason);
       draft.dismissed.add(batchId);
       draft.checkups = draft.checkups.filter((item) => item.batchId !== batchId);
@@ -5509,7 +5254,7 @@
         if (!current2?.rounds?.[round]) return start(index);
         const edits = draft.promptEdits.get(promptKey(current2, round));
         const challenge = edits?.[index];
-        const key = slotKey(current2, round, index);
+        const key = slotKey2(current2, round, index);
         draft.pendingSlots.add(key);
         paintActions();
         try {
@@ -5571,7 +5316,7 @@
       const round = current2 ? roundOf(current2) : 0;
       const edits = draft.promptEdits;
       const shown = shownPrompts(current2, round);
-      const key = slotKey(current2, round, index);
+      const key = slotKey2(current2, round, index);
       if (index === null) draft.loadingPrompts = true;
       else draft.pendingSlots.add(key);
       paintActions();
@@ -7721,7 +7466,7 @@
   function mount4(root) {
     let data2 = null;
     let error = null;
-    let loading2 = true;
+    let loading = true;
     let reloadTimer = 0;
     const offs = [];
     const summary = h("div", {});
@@ -7763,7 +7508,7 @@
     }
     async function load2(quiet) {
       if (!quiet) {
-        loading2 = !data2;
+        loading = !data2;
         error = null;
         render();
       }
@@ -7773,7 +7518,7 @@
       } catch (err) {
         if (!quiet || !data2) error = err;
       }
-      loading2 = false;
+      loading = false;
       render();
     }
     function allCells() {
@@ -7790,7 +7535,7 @@
       return cells;
     }
     function render() {
-      if (loading2) {
+      if (loading) {
         mount(summary, null);
         mount(body, skeleton(8, [22, 14, 30, 12]));
         return;
@@ -8034,7 +7779,7 @@
       const last = cell.last;
       const v = last?.verdict || "none";
       const isMember = Boolean(cell.memberRef);
-      const active2 = [...state.runs.values()].some((run) => isActive(run) && (isMember ? run.group?.id === cell.groupId && run.group?.ref === cell.memberRef : !run.group && run.target?.providerId === cell.providerId && run.target?.model === cell.model && (!cell.keyId || run.target?.keyId === cell.keyId)));
+      const active = [...state.runs.values()].some((run) => isActive(run) && (isMember ? run.group?.id === cell.groupId && run.group?.ref === cell.memberRef : !run.group && run.target?.providerId === cell.providerId && run.target?.model === cell.model && (!cell.keyId || run.target?.keyId === cell.keyId)));
       const keyQuery = cell.keyId ? `&key=${encodeURIComponent(cell.keyId)}` : "";
       if (cell.account && !cell.sub) cell = { ...cell, sub: cell.account };
       const detectHref = cell.detectHref === void 0 ? `#/detect?provider=${encodeURIComponent(cell.providerId)}&model=${encodeURIComponent(cell.model)}${keyQuery}` : cell.detectHref;
@@ -8051,7 +7796,7 @@
         "div",
         { class: "cell-top" },
         h("span", { class: `${isMember ? "" : "cell-model "}ellipsis grow`, text: title, title }),
-        active2 ? statusBadge("running", t("run.status.running")) : last ? verdictBadge(v, t(`verdict.${v}`)) : cell.note ? null : h("span", { class: "small faint", text: t("board.never") })
+        active ? statusBadge("running", t("run.status.running")) : last ? verdictBadge(v, t(`verdict.${v}`)) : cell.note ? null : h("span", { class: "small faint", text: t("board.never") })
       ));
       if (cell.note) add(el, h("p", { class: "small faint", text: cell.note }));
       if (cell.sub || cell.tag) {
@@ -8237,7 +7982,7 @@
     }
     let rows = [];
     let total = 0;
-    let loading2 = true;
+    let loading = true;
     let more = false;
     let error = null;
     let aborter = null;
@@ -8381,7 +8126,7 @@
       aborter = new AbortController();
       const signal = aborter.signal;
       if (reset) {
-        loading2 = true;
+        loading = true;
         error = null;
         paintTable();
       } else more = true;
@@ -8398,13 +8143,13 @@
         if (reset) error = err;
         else toast(`${t("history.loadFailed")}：${err.message || err}`, "error");
       }
-      loading2 = false;
+      loading = false;
       more = false;
       paintTable();
       paintPager();
     }
     function paintPager() {
-      if (loading2 || error || !rows.length) {
+      if (loading || error || !rows.length) {
         pager.replaceChildren();
         return;
       }
@@ -8414,7 +8159,7 @@
     }
     function paintTable() {
       paintSelection();
-      if (loading2) {
+      if (loading) {
         mount(tableSlot, skeleton(10, [12, 14, 22, 10, 12, 16]));
         return;
       }
@@ -8476,7 +8221,7 @@
         tr.setAttribute("aria-selected", box.checked ? "true" : "false");
         paintSelection();
       });
-      const active2 = row.status === "running" || row.status === "queued";
+      const active = row.status === "running" || row.status === "queued";
       const samplesTotal = (row.rounds || 1) * 3;
       const tr = h(
         "tr",
@@ -8493,7 +8238,7 @@
         ),
         h("td", { class: "mono", text: row.model, title: row.model }),
         h("td", { class: "muted", text: `${apiShort(row.api)} · ${clientLabel(row.client)}` }),
-        h("td", {}, active2 ? statusBadge(row.status, t(`run.status.${row.status}`)) : row.verdict ? verdictBadge(row.verdict, protocolIssueOf(row) ? t("result.protocolBadge") : null) : statusBadge(row.status, t(`run.status.${row.status}`))),
+        h("td", {}, active ? statusBadge(row.status, t(`run.status.${row.status}`)) : row.verdict ? verdictBadge(row.verdict, protocolIssueOf(row) ? t("result.protocolBadge") : null) : statusBadge(row.status, t(`run.status.${row.status}`))),
         h("td", { text: row.topName || row.top || "—", title: row.top || "" }),
         h("td", {}, row.probability === null || row.probability === void 0 ? h("span", { class: "faint", text: "—" }) : [ticks(row.probability, { count: 12, height: 10, pitch: 4 }), h("span", { class: "mono", text: fmtPct(row.probability) })]),
         h("td", { class: "num", text: `${row.validSamples ?? 0}/${samplesTotal}` }),
@@ -8528,7 +8273,7 @@
       }
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (!loading2 && !error) {
+        if (!loading && !error) {
           paintTable();
           paintPager();
         }
@@ -8555,7 +8300,7 @@
     const result = resultPanel({ readOnly: true });
     const edits = /* @__PURE__ */ new Map();
     const pending2 = /* @__PURE__ */ new Set();
-    const slotKey = (at, index) => `${at}:${index}`;
+    const slotKey2 = (at, index) => `${at}:${index}`;
     function failedAttempt(at, index) {
       const round = run?.rounds?.[at];
       const sample = round?.samples?.[index];
@@ -8563,10 +8308,10 @@
       return challenge?.prompt && isFailedSample(sample) ? `${challenge.id}:${sample.startedAt}` : null;
     }
     function replacement(at, index) {
-      const edit = edits.get(slotKey(at, index));
+      const edit = edits.get(slotKey2(at, index));
       return edit && edit.attempt === failedAttempt(at, index) ? edit.challenge : null;
     }
-    const canEdit = (index) => !state.engineError && !pending2.has(slotKey(roundAt, index)) && Boolean(failedAttempt(roundAt, index));
+    const canEdit = (index) => !state.engineError && !pending2.has(slotKey2(roundAt, index)) && Boolean(failedAttempt(roundAt, index));
     const actions = {
       canSwap: canEdit,
       canResample: (index) => canEdit(index) && Boolean(providerById(run.target?.providerId)),
@@ -8582,7 +8327,7 @@
       if (!(swap ? actions.canSwap(index) : actions.canResample(index))) return;
       const at = roundAt;
       const round = run.rounds[at];
-      const key = slotKey(at, index);
+      const key = slotKey2(at, index);
       const attempt = failedAttempt(at, index);
       pending2.add(key);
       cards[index].refreshActions();
@@ -8616,7 +8361,7 @@
     }
     function paint() {
       if (!run) return;
-      const active2 = isActive(run);
+      const active = isActive(run);
       mount(head, h(
         "div",
         { class: "detail-head" },
@@ -8640,11 +8385,11 @@
           { class: "row wrap" },
           h("a", { class: "btn btn-sm", href: `#/detect?provider=${encodeURIComponent(run.target?.providerId || "")}&model=${encodeURIComponent(run.target?.model || "")}` }, icon("play", 14), h("span", { text: t("history.detail.again") })),
           h("a", { class: "btn btn-sm", href: `#/history?provider=${encodeURIComponent(run.target?.providerId || "")}&model=${encodeURIComponent(run.target?.model || "")}&trend=1` }, icon("trend", 14), h("span", { text: t("history.trend") })),
-          active2 ? button(t("detect.stop"), { sm: true, icon: "stop", onClick: async () => {
+          active ? button(t("detect.stop"), { sm: true, icon: "stop", onClick: async () => {
             const updated = await api.cancelRun(run.id);
             if (updated?.id) setRun(updated);
           } }) : null,
-          button(t("common.delete"), { sm: true, icon: "trash", variant: "danger", disabled: active2, onClick: async () => {
+          button(t("common.delete"), { sm: true, icon: "trash", variant: "danger", disabled: active, onClick: async () => {
             const ok = await confirmDialog({ title: t("history.delete.title"), message: t("history.delete.message", { n: 1 }), confirm: t("common.delete"), danger: true });
             if (!ok) return;
             await api.deleteRuns([run.id]);
@@ -9183,7 +8928,7 @@
   }
   function mount6(root) {
     const offs = [];
-    let loading2 = !state.ready;
+    let loading = !state.ready;
     let error = null;
     const toolbar = h(
       "div",
@@ -9238,7 +8983,7 @@
       return rest ? h("span", { class: "small muted", text: `· ${rest}` }) : null;
     }
     function render() {
-      if (loading2) {
+      if (loading) {
         mount(body, skeleton(4, [24, 40, 16]));
         return;
       }
@@ -9323,7 +9068,7 @@
       } catch (err) {
         if (!state.schedules.length) error = err;
       }
-      loading2 = false;
+      loading = false;
       render();
     }
     offs.push(on("schedules", render));
@@ -10505,6 +10250,7 @@
     paintLangHint();
     const langField = field(t("override.langs"), h("div", { class: "stack gap-4" }, langBoxes, langHint));
     const note = h("input", { class: "input", type: "text", value: draft3.note || "", maxLength: 120, placeholder: t("override.note.placeholder") });
+    const saveError = h("p", { class: "note warn", role: "alert", hidden: true });
     const dlg = dialog({
       title: existing ? t("override.edit") : t("override.add"),
       cls: "wide",
@@ -10514,7 +10260,8 @@
         h("p", { class: "note", text: t("override.patch.hint") }),
         grid,
         langField,
-        field(t("override.note"), note)
+        field(t("override.note"), note),
+        saveError
       ],
       footer: [button(t("common.cancel"), { onClick: () => dlg.close() }), button(t("common.save"), { variant: "primary", onClick: async () => {
         const patch2 = {};
@@ -10532,11 +10279,21 @@
           return;
         }
         if (!Object.keys(patch2).length) {
+          saveError.hidden = false;
+          saveError.textContent = t("override.needPatch");
           toast(t("override.needPatch"), "error");
           return;
         }
+        saveError.hidden = true;
         const body = { providerId: provider.value, model: scope === "model" ? glob.value.trim() : "", patch: patch2, note: note.value.trim() };
-        const saved = existing ? await api.updateOverride(existing.id, body) : await api.createOverride(body);
+        let saved;
+        try {
+          saved = existing ? await api.updateOverride(existing.id, body) : await api.createOverride(body);
+        } catch (error) {
+          saveError.hidden = false;
+          saveError.textContent = String(error?.message || error);
+          return;
+        }
         applyItem("overrides", saved, "override");
         if (!existing) setList("overrides", await api.listOverrides().catch(() => null));
         toast(t("common.saved"), "ok");
@@ -11226,7 +10983,7 @@
   // page/ui/app.js
   var VIEWS = { detect: detect_exports, caps: caps_exports, board: board_exports, history: history_exports, schedules: schedules_exports, settings: settings_exports };
   var NAV = ["detect", "caps", "board", "history", "schedules", "settings"];
-  var params = new URLSearchParams(globalThis.FPLAB_PARAMS || location.search);
+  var params = new URLSearchParams(location.search);
   state.params = {
     theme: params.get("theme") === "dark" ? "dark" : params.get("theme") === "light" ? "light" : "",
     lang: params.get("lang") === "en" ? "en" : params.get("lang") === "zh" ? "zh" : "",
@@ -11275,6 +11032,8 @@
     const nav = h("nav", { class: "rail-nav", "aria-label": t("nav.label") }, NAV.map((id) => {
       const count = id === "detect" ? activeCount = h("span", { class: "count", hidden: true }) : null;
       const link = h("a", { class: "nav-item", href: `#/${id}`, title: t(`nav.${id}`) }, icon(id, 16), h("span", { text: t(`nav.${id}`) }), count);
+      link.addEventListener("mouseenter", () => prefetch(id));
+      link.addEventListener("focus", () => prefetch(id));
       navEls[id] = link;
       return link;
     }));
@@ -11444,6 +11203,7 @@
     renderShell();
     route();
     startEvents();
+    setTimeout(prefetchAll, 600);
   }
   var stopEvents = null;
   function startEvents() {
@@ -11494,8 +11254,6 @@
       if (status === "open") {
         state.conn = "open";
         if (info && !info.first) resync();
-        else reloadBootstrap().catch(() => {
-        });
       } else if (status === "retry") state.conn = "retry";
       paintConn();
     });
